@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>GTA: Тавда — прогулка от первого лица</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#9fc3d0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;touch-action:none}
+#game{position:fixed;inset:0}canvas{display:block;width:100%;height:100%;touch-action:none}
+#hud{position:fixed;z-index:4;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;pointer-events:none}
+.card{background:#101a25e8;color:#fff;border:1px solid #ffffff30;border-radius:13px;padding:10px 12px;box-shadow:0 6px 20px #0004;pointer-events:auto}
+#brand{max-width:min(78vw,430px)}#brand strong{font-size:15px}#msg{font-size:11px;color:#c5d0da;margin-top:3px;line-height:1.35}#address{font-size:12px;color:#fff;margin-top:5px;line-height:1.3}
+#menu{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:45%}
+button{border:1px solid #ffffff38;background:#263a4d;color:#fff;border-radius:10px;padding:9px 11px;font-weight:700;font-size:12px}
+button:active{background:#16745f}
+#controls{position:fixed;z-index:5;left:0;right:0;bottom:15px;display:flex;justify-content:space-between;align-items:end;padding:0 16px;pointer-events:none}
+#stick{width:148px;height:148px;border-radius:50%;background:#10203066;border:2px solid #ffffff88;position:relative;pointer-events:auto;touch-action:none;box-shadow:0 4px 18px #0003}
+#knob{position:absolute;width:58px;height:58px;border-radius:50%;background:#e8f2f2d9;border:2px solid #fff;left:43px;top:43px;box-shadow:0 3px 12px #0005}
+#lookhint{position:fixed;z-index:3;bottom:175px;right:15px;color:#fff;background:#101a2599;border-radius:9px;padding:7px 10px;font-size:11px;pointer-events:none}
+#actions{display:flex;flex-direction:column;gap:8px;align-items:end;pointer-events:auto}
+#actions button{min-width:72px;min-height:48px;font-size:12px;background:#102030c9}
+#actions button.big{min-width:90px;min-height:56px;background:#176b58e8}
+#cross{position:fixed;z-index:2;left:50%;top:50%;width:14px;height:14px;transform:translate(-50%,-50%);pointer-events:none;opacity:.7}
+#cross:before,#cross:after{content:"";position:absolute;background:white;box-shadow:0 1px 3px #000}
+#cross:before{width:14px;height:2px;top:6px}#cross:after{height:14px;width:2px;left:6px}
+#loading{position:fixed;z-index:10;inset:0;background:#111b26f2;color:#fff;display:flex;align-items:center;justify-content:center;text-align:center;padding:25px}
+#loading .inner{max-width:420px}#loading h1{font-size:22px;margin:0 0 10px}#loading p{font-size:13px;color:#c5d0da;line-height:1.5}
+#loading button{font-size:15px;padding:13px 18px;margin-top:10px}
+#stats{font-size:10px;color:#c7d2dc;margin-top:6px}
+@media(min-width:800px){#stick{width:125px;height:125px}#knob{left:34px;top:34px}#lookhint{bottom:145px}}
+</style>
+</head>
+<body>
+<div id="game"></div>
+<div id="cross"></div>
+<div id="hud">
+ <div class="card" id="brand"><strong>🌲 GTA: Тавда — прогулка</strong><div id="msg">Готовая офлайн-карта Тавды загружается из файлов проекта…</div><div id="address">📍 Определяем адрес…</div><div id="stats"></div><div style="font-size:9px;color:#aebdca;margin-top:4px">Картографические данные © OpenStreetMap contributors · ODbL</div></div>
+ <div id="menu"><button id="reset">⌖ Старт</button><button id="reload">↻ Перезагрузить</button></div>
+</div>
+<div id="lookhint">Веди пальцем по правой части экрана — осматривайся</div>
+<div id="controls">
+ <div id="stick"><div id="knob"></div></div>
+ <div id="actions">
+  <button id="jump">↑ Прыжок</button>
+  <button class="big" id="run">БЕГ</button>
+ </div>
+</div>
+<div id="loading"><div class="inner"><h1>GTA: Тавда</h1><p id="loadtext">Подключаем заранее подготовленную офлайн-карту Тавды…</p><div id="loadstats"></div><button id="start" style="display:none">Войти в город</button></div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.149.0/three.min.js"></script>
+<script src="tavda-map.js"></script>
+<script>
+if (!window.THREE) {
+ document.getElementById("loadtext").textContent = "Не удалось загрузить движок Three.js. Проверь доступ к CDN и открой файл через браузер с интернетом.";
+ throw new Error("Three.js CDN недоступен");
+}
+const THREE = window.THREE;
+
+/*
+ * GTA: Тавда — мир строится по фактическим OSM ways.
+ * Высота из OSM имеет приоритет; далее building:levels * 3 м.
+ * Если оба тега отсутствуют, применяется явно оценочная высота по типу здания.
+ */
+let CENTER={lat:58.04195326,lon:65.25994424};
+let spawnPoint={x:0,z:0};
+const R=6378137, COS=Math.cos(CENTER.lat*Math.PI/180);
+const CHUNK=512, CHUNK_RADIUS=1, LOAD_INTERVAL=650;
+const toLocal=(lon,lat)=>({x:(lon-CENTER.lon)*Math.PI/180*R*COS,z:-(lat-CENTER.lat)*Math.PI/180*R});
+const toGeo=(x,z)=>({lat:CENTER.lat-z/R*180/Math.PI,lon:CENTER.lon+x/(R*COS)*180/Math.PI});
+const msg=document.getElementById('msg'), stats=document.getElementById('stats'),
+ addressEl=document.getElementById('address'),loadtext=document.getElementById('loadtext'),loadstats=document.getElementById('loadstats');
+const scene=new THREE.Scene();scene.background=null;scene.fog=new THREE.Fog(0xb9d8e9,260,900);
+const camera=new THREE.PerspectiveCamera(76,innerWidth/innerHeight,.1,1200);camera.position.set(0,1.72,0);
+const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.35));renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=false;renderer.outputColorSpace=THREE.SRGBColorSpace;
+document.getElementById('game').appendChild(renderer.domElement);
+
+// Процедурное небо: оригинальный градиент без водяных знаков и внешних текстур.
+const skyGeo=new THREE.SphereGeometry(1100,32,20);
+const skyMat=new THREE.ShaderMaterial({
+ side:THREE.BackSide,depthWrite:false,
+ vertexShader:`varying vec3 vWorldDirection; void main(){ vec4 w=modelMatrix*vec4(position,1.0); vWorldDirection=normalize(w.xyz-cameraPosition); gl_Position=projectionMatrix*viewMatrix*w; }`,
+ fragmentShader:`varying vec3 vWorldDirection;
+ void main(){
+  float h=normalize(vWorldDirection).y;
+  vec3 horizon=vec3(0.78,0.89,0.95);
+  vec3 middle=vec3(0.36,0.61,0.86);
+  vec3 zenith=vec3(0.20,0.39,0.72);
+  float t=smoothstep(-0.10,0.72,h);
+  vec3 col=mix(horizon,middle,smoothstep(-0.08,0.28,h));
+  col=mix(col,zenith,smoothstep(0.22,0.92,h));
+  float sunGlow=pow(max(dot(normalize(vWorldDirection),normalize(vec3(-0.35,0.55,-0.75))),0.0),18.0);
+  col+=vec3(0.20,0.17,0.10)*sunGlow;
+  float haze=1.0-smoothstep(-0.03,0.18,h);
+  col=mix(col,vec3(0.79,0.89,0.94),haze*0.32);
+  gl_FragColor=vec4(col,1.0);
+ }`
+});
+const sky=new THREE.Mesh(skyGeo,skyMat);sky.frustumCulled=false;sky.renderOrder=-100;scene.add(sky);
+
+// Отдельный слой объёмных мягких облаков. Текстура создаётся локально на Canvas,
+// поэтому для неба не нужны сторонние изображения или дополнительные запросы.
+function makeCloudTexture(){
+ const c=document.createElement('canvas');c.width=512;c.height=256;
+ const ctx=c.getContext('2d');
+ const rand=(n)=>{const x=Math.sin(n*127.1+19.7)*43758.5453;return x-Math.floor(x);};
+ // Несколько перекрывающихся слоёв мягких куполов с более тёмным основанием.
+ for(let i=0;i<34;i++){
+  const x=55+rand(i+1)*402,y=82+rand(i+40)*95;
+  const rx=24+rand(i+80)*48,ry=18+rand(i+120)*30;
+  const g=ctx.createRadialGradient(x,y-ry*.18,2,x,y,Math.max(rx,ry)*1.25);
+  g.addColorStop(0,'rgba(255,255,255,0.96)');
+  g.addColorStop(.42,'rgba(250,253,255,0.86)');
+  g.addColorStop(.72,'rgba(224,235,243,0.54)');
+  g.addColorStop(1,'rgba(210,225,237,0)');
+  ctx.save();ctx.translate(x,y);ctx.scale(1,ry/rx);
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(0,0,rx,0,Math.PI*2);ctx.fill();ctx.restore();
+ }
+ // Нижняя широкая тень придаёт облаку объём.
+ const shade=ctx.createLinearGradient(0,145,0,238);
+ shade.addColorStop(0,'rgba(185,202,216,0)');
+ shade.addColorStop(.48,'rgba(174,194,210,0.15)');
+ shade.addColorStop(1,'rgba(174,194,210,0)');
+ ctx.fillStyle=shade;ctx.fillRect(0,130,512,126);
+ const tex=new THREE.CanvasTexture(c);tex.colorSpace=THREE.SRGBColorSpace;
+ tex.minFilter=THREE.LinearMipmapLinearFilter;tex.magFilter=THREE.LinearFilter;
+ return tex;
+}
+const cloudTexture=makeCloudTexture();
+const cloudLayer=new THREE.Group();scene.add(cloudLayer);
+const cloudSprites=[];
+for(let i=0;i<14;i++){
+ const material=new THREE.SpriteMaterial({map:cloudTexture,transparent:true,opacity:.78+((i%3)*.07),depthWrite:false,fog:false});
+ const sprite=new THREE.Sprite(material);
+ const a=i*2.399963,rad=250+(i%4)*92;
+ sprite.position.set(Math.cos(a)*rad,105+(i%5)*15,Math.sin(a)*rad);
+ sprite.scale.set(150+(i%4)*38,62+(i%3)*15,1);
+ sprite.renderOrder=-10;cloudLayer.add(sprite);cloudSprites.push(sprite);
+}
+
+scene.add(new THREE.HemisphereLight(0xd9edff,0x6e755e,2.0));
+const sun=new THREE.DirectionalLight(0xfff0d8,1.5);sun.position.set(-120,190,-80);scene.add(sun);
+// Видимый солнечный диск и мягкий ореол, независимые от облачных спрайтов.
+const sunGroup=new THREE.Group();scene.add(sunGroup);
+const sunDisk=new THREE.Mesh(new THREE.SphereGeometry(13,20,16),new THREE.MeshBasicMaterial({color:0xfff2c2}));
+sunDisk.position.set(-300,270,-520);sunGroup.add(sunDisk);
+const sunHalo=new THREE.Sprite(new THREE.SpriteMaterial({color:0xffe6ad,transparent:true,opacity:.20,depthWrite:false}));
+sunHalo.position.copy(sunDisk.position);sunHalo.scale.set(105,105,1);sunGroup.add(sunHalo);
+
+const mat=(color,rough=.9)=>new THREE.MeshStandardMaterial({color,roughness:rough});
+function proceduralTexture(kind){
+ const c=document.createElement('canvas');c.width=512;c.height=512;
+ const g=c.getContext('2d');
+ if(kind==='wall'){
+  g.fillStyle='#b9b3a5';g.fillRect(0,0,512,512);
+  // Fine plaster grain.
+  for(let i=0;i<6500;i++){const x=Math.random()*512,y=Math.random()*512,a=.025+Math.random()*.06;g.fillStyle=`rgba(55,48,40,${a})`;g.fillRect(x,y,1+Math.random()*2,1+Math.random()*2);}
+  // Repeating windows with frames, glass reflections and sills.
+  for(let y=42;y<512;y+=126)for(let x=34;x<512;x+=112){
+   g.fillStyle='#77736d';g.fillRect(x-5,y-5,76,88);
+   g.fillStyle='#d5d0c4';g.fillRect(x,y,66,78);
+   g.fillStyle='#526c7a';g.fillRect(x+5,y+5,56,66);
+   g.fillStyle='rgba(220,239,247,.48)';g.fillRect(x+9,y+8,15,58);
+   g.fillStyle='#d8d2c5';g.fillRect(x+30,y+4,4,70);g.fillRect(x+4,y+32,58,4);
+   g.fillStyle='#8c877d';g.fillRect(x-7,y+78,80,7);
+  }
+  // Subtle horizontal floor bands.
+  for(let y=0;y<512;y+=126){g.fillStyle='rgba(65,61,55,.16)';g.fillRect(0,y,512,3);}
+ }else if(kind==='roof'){
+  g.fillStyle='#77766f';g.fillRect(0,0,512,512);
+  for(let i=0;i<9000;i++){const v=90+Math.random()*75;g.fillStyle=`rgba(${v},${v},${v-4},${.12+Math.random()*.18})`;g.fillRect(Math.random()*512,Math.random()*512,1+Math.random()*5,1+Math.random()*3);}
+  g.strokeStyle='rgba(35,35,35,.25)';g.lineWidth=3;for(let y=24;y<512;y+=64){g.beginPath();g.moveTo(0,y);g.lineTo(512,y);g.stroke();}
+ }else if(kind==='asphalt'){
+  g.fillStyle='#393d40';g.fillRect(0,0,512,512);
+  for(let i=0;i<12000;i++){const v=70+Math.random()*65;g.fillStyle=`rgba(${v},${v},${v},${Math.random()*.2})`;g.fillRect(Math.random()*512,Math.random()*512,1+Math.random()*2,1+Math.random()*2);}
+ }else{
+  g.fillStyle='#879879';g.fillRect(0,0,512,512);
+  for(let i=0;i<5000;i++){g.fillStyle=`rgba(${40+Math.random()*40},${65+Math.random()*55},${35+Math.random()*30},.22)`;g.fillRect(Math.random()*512,Math.random()*512,2,2);}
+ }
+ const tex=new THREE.CanvasTexture(c);tex.colorSpace=THREE.SRGBColorSpace;
+ tex.wrapS=tex.wrapT=THREE.RepeatWrapping;tex.anisotropy=Math.min(4,renderer.capabilities.getMaxAnisotropy());
+ return tex;
+}
+const wallTexture=proceduralTexture('wall'),roofTexture=proceduralTexture('roof'),
+ asphaltTexture=proceduralTexture('asphalt'),grassTexture=proceduralTexture('grass');
+function makeWoodTexture(){
+ const c=document.createElement('canvas');c.width=512;c.height=512;const g=c.getContext('2d');
+ g.fillStyle='#8c6548';g.fillRect(0,0,512,512);
+ for(let y=0;y<512;y+=30){
+  const v=12+Math.random()*22;g.fillStyle=`rgb(${132+v},${91+v*.65},${59+v*.35})`;g.fillRect(0,y,512,27);
+  g.strokeStyle='rgba(40,25,15,.34)';g.lineWidth=2;g.beginPath();g.moveTo(0,y+28);g.lineTo(512,y+28);g.stroke();
+  for(let k=0;k<12;k++){const x=Math.random()*512;g.strokeStyle='rgba(48,29,17,.15)';g.lineWidth=1;g.beginPath();g.moveTo(x,y+3);g.bezierCurveTo(x+18,y+8,x-12,y+17,x+24,y+25);g.stroke();}
+ }
+ const tex=new THREE.CanvasTexture(c);tex.colorSpace=THREE.SRGBColorSpace;tex.wrapS=tex.wrapT=THREE.RepeatWrapping;return tex;
+}
+function makeBrickTexture(){
+ const c=document.createElement('canvas');c.width=512;c.height=512;const g=c.getContext('2d');
+ g.fillStyle='#a66f59';g.fillRect(0,0,512,512);
+ for(let y=0;y<512;y+=28)for(let x=-60+(Math.floor(y/28)%2)*60;x<512;x+=120){
+  g.fillStyle=['#a96e58','#b47a62','#985f4d','#bd846b'][Math.floor(Math.random()*4)];g.fillRect(x+2,y+2,116,24);
+  g.strokeStyle='rgba(235,211,190,.55)';g.strokeRect(x+2,y+2,116,24);
+ }
+ const tex=new THREE.CanvasTexture(c);tex.colorSpace=THREE.SRGBColorSpace;tex.wrapS=tex.wrapT=THREE.RepeatWrapping;return tex;
+}
+const woodTexture=makeWoodTexture(),brickTexture=makeBrickTexture();
+const groundMat=new THREE.MeshStandardMaterial({map:grassTexture,roughness:1});
+const asphaltMat=new THREE.MeshStandardMaterial({map:asphaltTexture,roughness:1});
+const sidewalkMat=mat(0xb9b8ad);
+const wallMats=[0xc9c3b4,0xb7c0bd,0xd1c8b9,0xaaaead,0xc5b6a8,0xbcc4c1].map(c=>new THREE.MeshStandardMaterial({map:wallTexture,color:c,roughness:.92}));
+const woodMats=[0x9a704f,0x79563d,0xb1835d,0x8c6548].map(c=>new THREE.MeshStandardMaterial({map:woodTexture,color:c,roughness:.94}));
+const brickMats=[0xb17a63,0x9b6552].map(c=>new THREE.MeshStandardMaterial({map:brickTexture,color:c,roughness:.93}));
+const roofMat=new THREE.MeshStandardMaterial({map:roofTexture,color:0x77736c,roughness:1});
+const roofVariants=[0x514b46,0x76513e,0x6a6b69,0x8b3f32].map(c=>new THREE.MeshStandardMaterial({color:c,roughness:1,side:THREE.DoubleSide}));
+const windowFrameMat=mat(0xe4ded0),windowGlassMat=new THREE.MeshStandardMaterial({color:0x557789,roughness:.25,metalness:.08}),doorMat=mat(0x60412f);
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(30000,30000),groundMat);
+ground.rotation.x=-Math.PI/2;ground.position.y=-.12;scene.add(ground);
+
+let yaw=0,pitch=0,ready=false,runMode=false,vertical=0,onGround=true;
+let moveX=0,moveY=0,lookPointer=null,lastLookX=0,lastLookY=0;
+const keys={};
+const chunks=new Map(), colliders=[];
+let lastChunkLoad=0,loadingChunks=new Set(),totalBuildings=0,totalRoads=0;const chunkFailures=new Map();
+const chunkKey=(cx,cz)=>`${cx}:${cz}`;
+const chunkFor=(x,z)=>({x:Math.floor(x/CHUNK),z:Math.floor(z/CHUNK)});
+function parseHeight(tags,area,type){
+ const raw=tags.height;
+ if(raw!==undefined){const n=parseFloat(String(raw).replace(',','.'));if(Number.isFinite(n)&&n>0){const unit=String(raw).toLowerCase();return unit.includes('ft')||unit.includes('feet')?n*.3048:n;}}
+ const levels=Number(tags['building:levels']);if(Number.isFinite(levels)&&levels>0)return levels*3;
+ if(['house','detached','semidetached_house','bungalow'].includes(type))return 5.8;
+ if(['apartments','commercial','retail','office','school','hospital','kindergarten','supermarket','train_station','industrial'].includes(type))return area>900?12:9;
+ return area<180?5.8:area<500?7.2:9;
+}
+function seeded(seed){let x=Math.sin(seed*127.1+311.7)*43758.5453;return x-Math.floor(x);}
+function addFacadeDetails(group,pts,h,seed,isWood){
+ const floors=Math.max(1,Math.min(2,Math.floor((h-.5)/2.8)));
+ const frameGeo=new THREE.BoxGeometry(1.05,1.18,.10),glassGeo=new THREE.BoxGeometry(.83,.96,.115);
+ const mullionGeo=new THREE.BoxGeometry(.045,.96,.13);
+ const edges=pts.map((a,e)=>{const b=pts[(e+1)%pts.length];return {e,a,b,len:Math.hypot(b.x-a.x,b.z-a.z)};}).sort((a,b)=>b.len-a.len).slice(0,2);
+ for(const edge of edges){
+  const {a,b,len}=edge,dx=b.x-a.x,dz=b.z-a.z;
+  if(len<5)continue;
+  const count=Math.max(1,Math.min(3,Math.floor(len/5.5)));
+  const angle=Math.atan2(-dz,dx),nx=-dz/len,nz=dx/len;
+  for(let f=0;f<floors;f++)for(let j=0;j<count;j++){
+   const t=(j+.5)/count,px=a.x+dx*t+nx*.07,pz=a.z+dz*t+nz*.07,py=1.35+f*2.75;
+   if(py+1.3>h-.25)continue;
+   const frame=new THREE.Mesh(frameGeo,windowFrameMat);frame.position.set(px,py,pz);frame.rotation.y=angle;group.add(frame);
+   const glass=new THREE.Mesh(glassGeo,windowGlassMat);glass.position.set(px,py,pz+Math.cos(angle)*.018);glass.rotation.y=angle;group.add(glass);
+  }
+ }
+}
+function addGableRoof(group,minX,maxX,minZ,maxZ,h,seed){
+ const sx=maxX-minX,sz=maxZ-minZ;if(sx<3||sz<3)return;
+ const alongX=sx>=sz,over=.28,peak=Math.min(2.0,Math.max(.7,Math.min(sx,sz)*.23));
+ const x1=minX-over,x2=maxX+over,z1=minZ-over,z2=maxZ+over;
+ const verts=[];
+ if(alongX){
+  const mid=(z1+z2)/2;
+  verts.push(x1,h,z1,x2,h,z1,x2,h+peak,mid, x1,h,z1,x2,h+peak,mid,x1,h+peak,mid);
+  verts.push(x1,h,z2,x2,h+peak,mid,x2,h,z2, x1,h,z2,x1,h+peak,mid,x2,h+peak,mid);
+ }else{
+  const mid=(x1+x2)/2;
+  verts.push(x1,h,z1,mid,h+peak,z1,x1,h,z2, x1,h,z2,mid,h+peak,z1,mid,h+peak,z2);
+  verts.push(x2,h,z1,x2,h,z2,mid,h+peak,z2, x2,h,z1,mid,h+peak,z2,mid,h+peak,z1);
+ }
+ const geo=new THREE.BufferGeometry();geo.setAttribute('position',new THREE.Float32BufferAttribute(verts,3));geo.computeVertexNormals();
+ const roof=new THREE.Mesh(geo,roofVariants[Math.floor(seeded(seed+17)*roofVariants.length)]);group.add(roof);
+}
+function addBuilding(group,nodes,tags,chunk){
+ const pts=nodes.map(n=>toLocal(n.lon,n.lat));if(pts.length<4)return;
+ const area=polygonArea(pts);if(area<8)return;
+ const xs=pts.map(p=>p.x),zs=pts.map(p=>p.z),minX=Math.min(...xs),maxX=Math.max(...xs),minZ=Math.min(...zs),maxZ=Math.max(...zs);
+ const type=String(tags.building||'yes').toLowerCase(),seed=Math.abs(Math.round((minX*17+minZ*31+area)*10));
+ const h=parseHeight(tags,area,type);
+ const shape=new THREE.Shape();shape.moveTo(pts[0].x,-pts[0].z);for(let i=1;i<pts.length;i++)shape.lineTo(pts[i].x,-pts[i].z);shape.closePath();
+ const geo=new THREE.ExtrudeGeometry(shape,{depth:Math.max(2,h),bevelEnabled:false,curveSegments:1});
+ let wall;
+ if(['house','detached','semidetached_house','bungalow'].includes(type)|| (type==='yes'&&area<260&&seeded(seed)>.22))wall=woodMats[Math.floor(seeded(seed+2)*woodMats.length)];
+ else if(['apartments','retail','commercial','industrial','school','hospital','kindergarten','office','supermarket'].includes(type)||area>600)wall=brickMats[Math.floor(seeded(seed+3)*brickMats.length)];
+ else wall=wallMats[Math.floor(seeded(seed+4)*wallMats.length)];
+ const mesh=new THREE.Mesh(geo,[wall,roofMat]);mesh.rotation.x=-Math.PI/2;mesh.position.y=0;group.add(mesh);
+ if(h<8.5&&area<420)addGableRoof(group,minX,maxX,minZ,maxZ,h,seed);
+ if(area>42&&!['garage','garages','shed','roof','ruins'].includes(type))addFacadeDetails(group,pts,h,seed,wall===woodMats[0]||wall===woodMats[1]||wall===woodMats[2]||wall===woodMats[3]);
+ // Entrance door on the longest facade, with a small porch step.
+ if(area>28&&area<900){
+  let best=null;for(let i=0;i<pts.length;i++){const a=pts[i],b=pts[(i+1)%pts.length],len=Math.hypot(b.x-a.x,b.z-a.z);if(!best||len>best.len)best={a,b,len};}
+  if(best&&best.len>5){const dx=best.b.x-best.a.x,dz=best.b.z-best.a.z,l=best.len,nx=-dz/l,nz=dx/l,px=(best.a.x+best.b.x)/2+nx*.09,pz=(best.a.z+best.b.z)/2+nz*.09,ang=Math.atan2(-dz,dx);
+   const door=new THREE.Mesh(new THREE.BoxGeometry(.92,2.05,.12),doorMat);door.position.set(px,1.03,pz);door.rotation.y=ang;group.add(door);
+  }
+ }
+ const col={minX,maxX,minZ,maxZ,pts,chunk:chunk.key};colliders.push(col);chunk.colliders.push(col);
+}
+const treeTrunkMat=mat(0x6b4930),birchTrunkMat=mat(0xe1dfd2),pineMat=mat(0x315c3d),spruceMat=mat(0x244d38),leafMat=mat(0x477b42),leafLightMat=mat(0x65934c);
+const trunkGeo=new THREE.CylinderGeometry(.13,.21,3.2,6),birchGeo=new THREE.CylinderGeometry(.12,.17,3.4,6);
+const crownGeo=new THREE.SphereGeometry(1,7,6),pineCrownGeo=new THREE.ConeGeometry(1,2.5,7);
+function pointInPoly(x,z,pts){let inside=false;for(let i=0,j=pts.length-1;i<pts.length;j=i++){const a=pts[i],b=pts[j];if(((a.z>z)!==(b.z>z))&&(x<(b.x-a.x)*(z-a.z)/(b.z-a.z)+a.x))inside=!inside;}return inside;}
+function distToSegment(px,pz,a,b){const dx=b.x-a.x,dz=b.z-a.z,t=Math.max(0,Math.min(1,((px-a.x)*dx+(pz-a.z)*dz)/(dx*dx+dz*dz||1)));return Math.hypot(px-a.x-t*dx,pz-a.z-t*dz);}
+function addChunkTrees(group,cx,cz,buildingPolys,roadLines){
+ const rand=(n)=>seeded((cx+1000)*7919+(cz+1000)*104729+n*37);
+ const broad=[],birch=[],pine=[],spruce=[];
+ for(let i=0;i<95;i++){
+  const x=cx*CHUNK+rand(i+1)*CHUNK,z=cz*CHUNK+rand(i+181)*CHUNK;
+  if(buildingPolys.some(p=>x>=p.minX-2&&x<=p.maxX+2&&z>=p.minZ-2&&z<=p.maxZ+2&&pointInPoly(x,z,p.pts)))continue;
+  let nearRoad=false;for(const r of roadLines){if(distToSegment(x,z,r.a,r.b)<r.width/2+3.2){nearRoad=true;break;}}
+  if(nearRoad)continue;
+  const roll=rand(i+401),scale=.78+rand(i+601)*.65;
+  const type=roll<.34?'birch':roll<.69?'pine':roll<.87?'spruce':'broad';
+  const y=0;
+  if(type==='birch')birch.push({x,z,scale});
+  else if(type==='pine')pine.push({x,z,scale});
+  else if(type==='spruce')spruce.push({x,z,scale});
+  else broad.push({x,z,scale});
+ }
+ function inst(geo,material,list,kind){
+  if(!list.length)return;const mesh=new THREE.InstancedMesh(geo,material,list.length),dummy=new THREE.Object3D();
+  list.forEach((p,i)=>{dummy.position.set(p.x,kind==='crown'?4.1*p.scale:1.6*p.scale,p.z);dummy.scale.setScalar(p.scale);dummy.rotation.y=rand(i+901)*Math.PI*2;dummy.updateMatrix();mesh.setMatrixAt(i,dummy.matrix);});
+  mesh.instanceMatrix.needsUpdate=true;mesh.castShadow=false;mesh.receiveShadow=false;group.add(mesh);
+ }
+ inst(trunkGeo,treeTrunkMat,broad,'trunk');inst(crownGeo,leafMat,broad,'crown');
+ inst(birchGeo,birchTrunkMat,birch,'trunk');inst(crownGeo,leafLightMat,birch,'crown');
+ inst(trunkGeo,treeTrunkMat,pine,'trunk');inst(trunkGeo,treeTrunkMat,spruce,'trunk');
+ inst(pineCrownGeo,pineMat,pine,'crown');inst(pineCrownGeo,spruceMat,spruce,'crown');
+}
+function makeRoad(group,a,b,width){
+ const dx=b.x-a.x,dz=b.z-a.z,len=Math.hypot(dx,dz);if(len<1)return;
+ const mesh=new THREE.Mesh(new THREE.BoxGeometry(width,.08,len),asphaltMat);
+ mesh.position.set((a.x+b.x)/2,.0,(a.z+b.z)/2);mesh.rotation.y=Math.atan2(dx,dz);group.add(mesh);
+ const edgeW=Math.max(.55,width*.1);
+ for(const side of [-1,1]){
+  const off=width/2+edgeW/2,nx=dz/len*off*side,nz=-dx/len*off*side;
+  const sw=new THREE.Mesh(new THREE.BoxGeometry(edgeW,.11,len),sidewalkMat);
+  sw.position.set((a.x+b.x)/2+nx,.035,(a.z+b.z)/2+nz);sw.rotation.y=mesh.rotation.y;group.add(sw);
+ }
+}
+function addRoadWay(group,nodes,tags){
+ if(nodes.length<2)return;
+ const highway=tags.highway||'residential';
+ const widths={motorway:13,trunk:12,primary:10,secondary:8,tertiary:7,residential:6,unclassified:5,service:3.5,living_street:4,pedestrian:4,track:3,path:1.8,footway:1.6,cycleway:1.8,steps:1.5,tertiary_link:5,secondary_link:6,primary_link:7};
+ const width=widths[highway]||4.5,pts=nodes.map(n=>toLocal(n.lon,n.lat));
+ for(let i=0;i<pts.length-1;i++)makeRoad(group,pts[i],pts[i+1],width);
+}
+function chunkBounds(cx,cz){
+ const x1=cx*CHUNK,z1=cz*CHUNK,x2=x1+CHUNK,z2=z1+CHUNK;
+ const a=toGeo(x1,z2),b=toGeo(x2,z1);
+ return [a.lat,a.lon,b.lat,b.lon];
+}
+async function loadChunk(cx,cz,strict=false){
+ const key=chunkKey(cx,cz);
+ if(chunks.has(key)||loadingChunks.has(key))return;
+ loadingChunks.add(key);
+ try{
+  const data=window.TAVDA_MAP?.chunks?.[key];
+  if(!data)return; // empty tile: no network request and no error
+  const group=new THREE.Group(),chunk={key,group,colliders:[],buildings:0,roads:0};
+  const fromLocal=([x,z])=>{const g=toGeo(x,z);return {lon:g.lon,lat:g.lat};};
+  for(const b of data.b||[]){
+   const pts=b.p.map(fromLocal);
+   addBuilding(group,pts,b.t||{},chunk);
+   chunk.buildings++;
+  }
+  const roadLines=[];
+  for(const r of data.r||[]){
+   const pts=r.p.map(fromLocal).map(n=>toLocal(n.lon,n.lat));
+   const highway=r.h||'residential';
+   addRoadWay(group,pts.map(p=>{const g=toGeo(p.x,p.z);return {lon:g.lon,lat:g.lat};}),{highway,surface:r.s||''});
+   const widths={motorway:13,trunk:12,primary:10,secondary:8,tertiary:7,residential:6,unclassified:5,service:3.5,living_street:4,pedestrian:4,track:3,path:1.8,footway:1.6,cycleway:1.8,steps:1.5};
+   for(let i=0;i<pts.length-1;i++)roadLines.push({a:pts[i],b:pts[i+1],width:widths[highway]||4.5});
+   chunk.roads++;
+  }
+  addChunkTrees(group,cx,cz,chunk.colliders,roadLines);
+  scene.add(group);
+  chunks.set(key,chunk);
+  totalBuildings+=chunk.buildings;
+  totalRoads+=chunk.roads;
+  updateStats();
+ }catch(err){
+  console.error('Offline map tile failed',key,err);
+  if(strict)throw err;
+ }finally{loadingChunks.delete(key);}
+}
+function disposeChunk(chunk){
+ scene.remove(chunk.group);
+ chunk.group.traverse(o=>{if(o.geometry)o.geometry.dispose();});
+ for(const c of chunk.colliders){const i=colliders.indexOf(c);if(i>=0)colliders.splice(i,1);}
+ totalBuildings-=chunk.buildings;totalRoads-=chunk.roads;
+}
+function updateStats(){
+ stats.textContent=`Офлайн рядом: ${totalBuildings} зданий · ${totalRoads} дорожных сегментов`;
+}
+async function streamWorld(force=false){
+ const now=performance.now();if(!force&&now-lastChunkLoad<LOAD_INTERVAL)return;lastChunkLoad=now;
+ const c=chunkFor(camera.position.x,camera.position.z),wanted=new Set();
+ const jobs=[];
+ for(let x=c.x-CHUNK_RADIUS;x<=c.x+CHUNK_RADIUS;x++)for(let z=c.z-CHUNK_RADIUS;z<=c.z+CHUNK_RADIUS;z++){
+  const key=chunkKey(x,z);wanted.add(key);
+  const fail=chunkFailures.get(key),wait=fail?Math.min(60000,4000*Math.pow(2,Math.min(fail.count-1,4))):0;
+  if(!chunks.has(key)&&!loadingChunks.has(key)&&(!fail||Date.now()-fail.at>wait))jobs.push([x,z]);
+ }
+ for(const [key,chunk] of chunks){if(!wanted.has(key)){disposeChunk(chunk);chunks.delete(key);}}
+ // Сначала ближайшие к игроку квадраты, чтобы стартовая позиция не оказалась пустой.
+ jobs.sort((a,b)=>Math.hypot(a[0]-c.x,a[1]-c.z)-Math.hypot(b[0]-c.x,b[1]-c.z));
+ // Ограниченная параллельность: центральные участки приоритетнее дальних.
+ await Promise.allSettled(jobs.slice(0,4).map(([x,z])=>loadChunk(x,z)));
+}
+function pointInPolygon(x,z,pts){
+ let inside=false;
+ for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+  const a=pts[i],b=pts[j];
+  if(((a.z>z)!==(b.z>z))&&(x<(b.x-a.x)*(z-a.z)/(b.z-a.z)+a.x))inside=!inside;
+ }
+ return inside;
+}
+function collides(x,z){
+ for(const b of colliders){
+  if(x<b.minX-0.35||x>b.maxX+0.35||z<b.minZ-0.35||z>b.maxZ+0.35)continue;
+  if(pointInPolygon(x,z,b.pts))return true;
+  // Дополнительный небольшой радиус от стен.
+  for(let i=0;i<b.pts.length;i++){
+   const a=b.pts[i],q=b.pts[(i+1)%b.pts.length],dx=q.x-a.x,dz=q.z-a.z;
+   const t=THREE.MathUtils.clamp(((x-a.x)*dx+(z-a.z)*dz)/(dx*dx+dz*dz||1),0,1);
+   if(Math.hypot(x-(a.x+t*dx),z-(a.z+t*dz))<.35)return true;
+  }
+ }
+ return false;
+}
+
+function findSafeSpawn(){
+ // Start close to the geocoded building but never inside a mapped building polygon.
+ if(!collides(0,0))return {x:0,z:0};
+ for(let r=2;r<=36;r+=2){
+  for(let i=0;i<32;i++){
+   const a=i*Math.PI*2/32,x=Math.cos(a)*r,z=Math.sin(a)*r;
+   if(!collides(x,z))return {x,z};
+  }
+ }
+ return {x:0,z:0};
+}
+
+function resetPlayer(){
+ // Стартуем в пределах исходной зоны Тавды; игрок остаётся на уровне земли.
+ camera.position.set(spawnPoint.x,1.72,spawnPoint.z);yaw=0;pitch=0;vertical=0;onGround=true;
+ camera.rotation.set(0,yaw,0,'YXZ');streamWorld(true);
+}
+const stick=document.getElementById('stick'),knob=document.getElementById('knob');
+function updateStick(e){
+ const r=stick.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;
+ let dx=e.clientX-cx,dy=e.clientY-cy;const max=47,len=Math.hypot(dx,dy);if(len>max){dx*=max/len;dy*=max/len;}
+ knob.style.transform=`translate(${dx}px,${dy}px)`;moveX=dx/max;moveY=dy/max;
+}
+stick.addEventListener('pointerdown',e=>{e.preventDefault();stick.setPointerCapture(e.pointerId);updateStick(e);});
+stick.addEventListener('pointermove',e=>{if(e.buttons||e.pressure>0)updateStick(e);});
+function stopStick(){moveX=0;moveY=0;knob.style.transform='translate(0,0)';}
+stick.addEventListener('pointerup',stopStick);stick.addEventListener('pointercancel',stopStick);
+renderer.domElement.addEventListener('pointerdown',e=>{
+ if(e.clientX<innerWidth*.38&&e.clientY>innerHeight*.45)return;
+ lookPointer=e.pointerId;lastLookX=e.clientX;lastLookY=e.clientY;
+ renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove',e=>{
+ if(lookPointer!==e.pointerId)return;
+ const dx=e.clientX-lastLookX,dy=e.clientY-lastLookY;lastLookX=e.clientX;lastLookY=e.clientY;
+ yaw-=dx*.0042;pitch-=dy*.0032;pitch=THREE.MathUtils.clamp(pitch,-1.15,1.15);camera.rotation.set(pitch,yaw,0,'YXZ');
+});
+function endLook(e){if(lookPointer===e.pointerId)lookPointer=null;}
+renderer.domElement.addEventListener('pointerup',endLook);renderer.domElement.addEventListener('pointercancel',endLook);
+const runBtn=document.getElementById('run');
+runBtn.addEventListener('pointerdown',e=>{e.preventDefault();runMode=true;});
+['pointerup','pointercancel','pointerleave'].forEach(ev=>runBtn.addEventListener(ev,()=>runMode=false));
+document.getElementById('jump').onclick=()=>{if(onGround){vertical=5.2;onGround=false;}};
+document.getElementById('reset').onclick=resetPlayer;
+document.getElementById('reload').onclick=()=>location.reload();
+window.addEventListener('keydown',e=>{keys[e.code]=true;});
+window.addEventListener('keyup',e=>{keys[e.code]=false;});
+window.addEventListener('blur',()=>{stopStick();runMode=false;for(const k in keys)keys[k]=false;});
+
+let lastAddressAt=0,lastAddressX=Infinity,lastAddressZ=Infinity,addressBusy=false;
+async function updateAddress(force=false){
+ const now=Date.now(),x=camera.position.x,z=camera.position.z;
+ if(!force&&now-lastAddressAt<12000&&Math.hypot(x-lastAddressX,z-lastAddressZ)<35)return;
+ lastAddressAt=now;lastAddressX=x;lastAddressZ=z;
+ const geo=toGeo(x,z);
+ const items=window.TAVDA_MAP?.addresses||[];
+ let best=null,bestD=Infinity;
+ for(const a of items){
+  const d=Math.hypot(a.x-x,a.z-z);
+  if(d<bestD){bestD=d;best=a;}
+ }
+ if(best&&bestD<100){
+  const street=best.street||'Тавда';
+  addressEl.textContent=`📍 Тавда, ${street}${best.house?', '+best.house:''}`;
+ }else{
+  addressEl.textContent=`📍 Тавда · ${geo.lat.toFixed(5)}, ${geo.lon.toFixed(5)}`;
+ }
+}
+let last=performance.now();
+function animate(now){
+ requestAnimationFrame(animate);
+ const dt=Math.min((now-last)/1000,.04);last=now;
+ if(ready){
+  sky.position.copy(camera.position);
+  cloudLayer.position.set(camera.position.x,0,camera.position.z);
+  sunGroup.position.set(camera.position.x,0,camera.position.z);
+  let forward=-moveY+(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
+  let strafe=moveX+(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0);
+  const l=Math.hypot(forward,strafe)||1;forward/=l;strafe/=l;
+  const speed=runMode?7.2:3.8;
+  const dx=(-Math.sin(yaw)*forward+Math.cos(yaw)*strafe)*speed*dt;
+  const dz=(-Math.cos(yaw)*forward-Math.sin(yaw)*strafe)*speed*dt;
+  const nx=camera.position.x+dx,nz=camera.position.z+dz;
+  if(!collides(nx,camera.position.z))camera.position.x=nx;
+  if(!collides(camera.position.x,nz))camera.position.z=nz;
+  vertical-=14*dt;camera.position.y+=vertical*dt;
+  if(camera.position.y<1.72){camera.position.y=1.72;vertical=0;onGround=true;}
+  streamWorld();updateAddress();
+ }
+ renderer.render(scene,camera);
+}
+requestAnimationFrame(animate);
+window.addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+async function boot(){
+ try{
+  const meta=window.TAVDA_MAP?.meta;
+  if(!meta||!window.TAVDA_MAP.chunks)throw new Error('Не найден map/tavda-map.js. Проверь структуру файлов GitHub Pages.');
+  CENTER={lat:meta.spawn.lat,lon:meta.spawn.lon};
+  camera.position.set(0,1.72,0);
+  loadtext.textContent='Подключаем готовую карту Тавды…';
+  loadstats.textContent=`OSM: ${meta.counts.buildings.toLocaleString('ru-RU')} зданий · ${meta.counts.road_segments.toLocaleString('ru-RU')} сегментов дорог · ${meta.counts.chunks} участков`;
+  const startChunk=chunkFor(0,0);
+  await loadChunk(startChunk.x,startChunk.z,true);
+  spawnPoint=findSafeSpawn();
+  camera.position.set(spawnPoint.x,1.72,spawnPoint.z);
+  if(!chunks.size)throw new Error('В стартовом участке нет геометрии. Проверь map/tavda-map.js.');
+  ready=true;
+  await streamWorld(true);
+  updateAddress(true);
+  msg.textContent='Офлайн-карта Тавды · старт рядом с улицей Гагарина, 20 · картографические API не используются.';
+  loadtext.textContent='Готово! Мир Тавды подготовлен заранее.';
+  loadstats.textContent=`В наборе: ${meta.counts.buildings.toLocaleString('ru-RU')} зданий · ${meta.counts.road_segments.toLocaleString('ru-RU')} сегментов дорог`;
+  document.getElementById('start').textContent='Войти в город';
+  document.getElementById('start').style.display='inline-block';
+  document.getElementById('start').onclick=()=>document.getElementById('loading').style.display='none';
+ }catch(err){
+  console.error(err);
+  loadtext.textContent='Не удалось открыть готовую карту.';
+  loadstats.textContent=String(err.message||err);
+  document.getElementById('start').textContent='Повторить запуск';
+  document.getElementById('start').style.display='inline-block';
+  document.getElementById('start').onclick=()=>{document.getElementById('start').style.display='none';boot();};
+ }
+}
+boot();
+</script>
+</body>
+</html>
