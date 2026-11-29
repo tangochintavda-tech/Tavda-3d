@@ -1,0 +1,464 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>GTA: Тавда — прогулка от первого лица</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#9fc3d0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;touch-action:none}
+#game{position:fixed;inset:0}canvas{display:block;width:100%;height:100%;touch-action:none}
+#hud{position:fixed;z-index:4;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:flex-start;gap:8px;pointer-events:none}
+.card{background:#101a25e8;color:#fff;border:1px solid #ffffff30;border-radius:13px;padding:10px 12px;box-shadow:0 6px 20px #0004;pointer-events:auto}
+#brand{max-width:min(78vw,430px)}#brand strong{font-size:15px}#msg{font-size:11px;color:#c5d0da;margin-top:3px;line-height:1.35}#address{font-size:12px;color:#fff;margin-top:5px;line-height:1.3}
+#menu{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;max-width:45%}
+button{border:1px solid #ffffff38;background:#263a4d;color:#fff;border-radius:10px;padding:9px 11px;font-weight:700;font-size:12px}
+button:active{background:#16745f}
+#controls{position:fixed;z-index:5;left:0;right:0;bottom:15px;display:flex;justify-content:space-between;align-items:end;padding:0 16px;pointer-events:none}
+#stick{width:148px;height:148px;border-radius:50%;background:#10203066;border:2px solid #ffffff88;position:relative;pointer-events:auto;touch-action:none;box-shadow:0 4px 18px #0003}
+#knob{position:absolute;width:58px;height:58px;border-radius:50%;background:#e8f2f2d9;border:2px solid #fff;left:43px;top:43px;box-shadow:0 3px 12px #0005}
+#lookhint{position:fixed;z-index:3;bottom:175px;right:15px;color:#fff;background:#101a2599;border-radius:9px;padding:7px 10px;font-size:11px;pointer-events:none}
+#actions{display:flex;flex-direction:column;gap:8px;align-items:end;pointer-events:auto}
+#actions button{min-width:72px;min-height:48px;font-size:12px;background:#102030c9}
+#actions button.big{min-width:90px;min-height:56px;background:#176b58e8}
+#cross{position:fixed;z-index:2;left:50%;top:50%;width:14px;height:14px;transform:translate(-50%,-50%);pointer-events:none;opacity:.7}
+#cross:before,#cross:after{content:"";position:absolute;background:white;box-shadow:0 1px 3px #000}
+#cross:before{width:14px;height:2px;top:6px}#cross:after{height:14px;width:2px;left:6px}
+#loading{position:fixed;z-index:10;inset:0;background:#111b26f2;color:#fff;display:flex;align-items:center;justify-content:center;text-align:center;padding:25px}
+#loading .inner{max-width:420px}#loading h1{font-size:22px;margin:0 0 10px}#loading p{font-size:13px;color:#c5d0da;line-height:1.5}
+#loading button{font-size:15px;padding:13px 18px;margin-top:10px}
+#stats{font-size:10px;color:#c7d2dc;margin-top:6px}
+@media(min-width:800px){#stick{width:125px;height:125px}#knob{left:34px;top:34px}#lookhint{bottom:145px}}
+</style>
+</head>
+<body>
+<div id="game"></div>
+<div id="cross"></div>
+<div id="hud">
+ <div class="card" id="brand"><strong>🌲 GTA: Тавда — прогулка</strong><div id="msg">Загружаем реальные дороги и здания OpenStreetMap…</div><div id="address">📍 Определяем адрес…</div><div id="stats"></div></div>
+ <div id="menu"><button id="reset">⌖ Старт</button><button id="reload">↻ Перезагрузить</button></div>
+</div>
+<div id="lookhint">Веди пальцем по правой части экрана — осматривайся</div>
+<div id="controls">
+ <div id="stick"><div id="knob"></div></div>
+ <div id="actions">
+  <button id="jump">↑ Прыжок</button>
+  <button class="big" id="run">БЕГ</button>
+ </div>
+</div>
+<div id="loading"><div class="inner"><h1>GTA: Тавда</h1><p id="loadtext">Строим улицы и дома по данным OpenStreetMap. Это может занять несколько секунд.</p><div id="loadstats"></div><button id="start" style="display:none">Войти в город</button></div></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/0.149.0/three.min.js"></script>
+<script>
+if (!window.THREE) {
+ document.getElementById("loadtext").textContent = "Не удалось загрузить движок Three.js. Проверь доступ к CDN и открой файл через браузер с интернетом.";
+ throw new Error("Three.js CDN недоступен");
+}
+const THREE = window.THREE;
+
+/*
+ * GTA: Тавда — мир строится по фактическим OSM ways.
+ * Высота из OSM имеет приоритет; далее building:levels * 3 м.
+ * Если оба тега отсутствуют, применяется явно оценочная высота по типу здания.
+ */
+const CENTER={lat:58.04,lon:65.27};
+const R=6378137, COS=Math.cos(CENTER.lat*Math.PI/180);
+const CHUNK=260, CHUNK_RADIUS=1, LOAD_INTERVAL=900;
+const toLocal=(lon,lat)=>({x:(lon-CENTER.lon)*Math.PI/180*R*COS,z:-(lat-CENTER.lat)*Math.PI/180*R});
+const toGeo=(x,z)=>({lat:CENTER.lat-z/R*180/Math.PI,lon:CENTER.lon+x/(R*COS)*180/Math.PI});
+const msg=document.getElementById('msg'), stats=document.getElementById('stats'),
+ addressEl=document.getElementById('address'),loadtext=document.getElementById('loadtext'),loadstats=document.getElementById('loadstats');
+const scene=new THREE.Scene();scene.background=null;scene.fog=new THREE.Fog(0xb9d8e9,260,900);
+const camera=new THREE.PerspectiveCamera(76,innerWidth/innerHeight,.1,1200);camera.position.set(0,1.72,0);
+const renderer=new THREE.WebGLRenderer({antialias:false,powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.35));renderer.setSize(innerWidth,innerHeight);
+renderer.shadowMap.enabled=false;renderer.outputColorSpace=THREE.SRGBColorSpace;
+document.getElementById('game').appendChild(renderer.domElement);
+
+// Процедурное небо: оригинальный градиент без водяных знаков и внешних текстур.
+const skyGeo=new THREE.SphereGeometry(1100,32,20);
+const skyMat=new THREE.ShaderMaterial({
+ side:THREE.BackSide,depthWrite:false,
+ vertexShader:`varying vec3 vWorldDirection; void main(){ vec4 w=modelMatrix*vec4(position,1.0); vWorldDirection=normalize(w.xyz-cameraPosition); gl_Position=projectionMatrix*viewMatrix*w; }`,
+ fragmentShader:`varying vec3 vWorldDirection;
+ void main(){
+  float h=normalize(vWorldDirection).y;
+  vec3 horizon=vec3(0.78,0.89,0.95);
+  vec3 middle=vec3(0.36,0.61,0.86);
+  vec3 zenith=vec3(0.20,0.39,0.72);
+  float t=smoothstep(-0.10,0.72,h);
+  vec3 col=mix(horizon,middle,smoothstep(-0.08,0.28,h));
+  col=mix(col,zenith,smoothstep(0.22,0.92,h));
+  float sunGlow=pow(max(dot(normalize(vWorldDirection),normalize(vec3(-0.35,0.55,-0.75))),0.0),18.0);
+  col+=vec3(0.20,0.17,0.10)*sunGlow;
+  float haze=1.0-smoothstep(-0.03,0.18,h);
+  col=mix(col,vec3(0.79,0.89,0.94),haze*0.32);
+  gl_FragColor=vec4(col,1.0);
+ }`
+});
+const sky=new THREE.Mesh(skyGeo,skyMat);sky.frustumCulled=false;sky.renderOrder=-100;scene.add(sky);
+
+// Отдельный слой объёмных мягких облаков. Текстура создаётся локально на Canvas,
+// поэтому для неба не нужны сторонние изображения или дополнительные запросы.
+function makeCloudTexture(){
+ const c=document.createElement('canvas');c.width=512;c.height=256;
+ const ctx=c.getContext('2d');
+ const rand=(n)=>{const x=Math.sin(n*127.1+19.7)*43758.5453;return x-Math.floor(x);};
+ // Несколько перекрывающихся слоёв мягких куполов с более тёмным основанием.
+ for(let i=0;i<34;i++){
+  const x=55+rand(i+1)*402,y=82+rand(i+40)*95;
+  const rx=24+rand(i+80)*48,ry=18+rand(i+120)*30;
+  const g=ctx.createRadialGradient(x,y-ry*.18,2,x,y,Math.max(rx,ry)*1.25);
+  g.addColorStop(0,'rgba(255,255,255,0.96)');
+  g.addColorStop(.42,'rgba(250,253,255,0.86)');
+  g.addColorStop(.72,'rgba(224,235,243,0.54)');
+  g.addColorStop(1,'rgba(210,225,237,0)');
+  ctx.save();ctx.translate(x,y);ctx.scale(1,ry/rx);
+  ctx.fillStyle=g;ctx.beginPath();ctx.arc(0,0,rx,0,Math.PI*2);ctx.fill();ctx.restore();
+ }
+ // Нижняя широкая тень придаёт облаку объём.
+ const shade=ctx.createLinearGradient(0,145,0,238);
+ shade.addColorStop(0,'rgba(185,202,216,0)');
+ shade.addColorStop(.48,'rgba(174,194,210,0.15)');
+ shade.addColorStop(1,'rgba(174,194,210,0)');
+ ctx.fillStyle=shade;ctx.fillRect(0,130,512,126);
+ const tex=new THREE.CanvasTexture(c);tex.colorSpace=THREE.SRGBColorSpace;
+ tex.minFilter=THREE.LinearMipmapLinearFilter;tex.magFilter=THREE.LinearFilter;
+ return tex;
+}
+const cloudTexture=makeCloudTexture();
+const cloudLayer=new THREE.Group();scene.add(cloudLayer);
+const cloudSprites=[];
+for(let i=0;i<14;i++){
+ const material=new THREE.SpriteMaterial({map:cloudTexture,transparent:true,opacity:.78+((i%3)*.07),depthWrite:false,fog:false});
+ const sprite=new THREE.Sprite(material);
+ const a=i*2.399963,rad=250+(i%4)*92;
+ sprite.position.set(Math.cos(a)*rad,105+(i%5)*15,Math.sin(a)*rad);
+ sprite.scale.set(150+(i%4)*38,62+(i%3)*15,1);
+ sprite.renderOrder=-10;cloudLayer.add(sprite);cloudSprites.push(sprite);
+}
+
+scene.add(new THREE.HemisphereLight(0xd9edff,0x6e755e,2.0));
+const sun=new THREE.DirectionalLight(0xfff0d8,1.5);sun.position.set(-120,190,-80);scene.add(sun);
+const mat=(color,rough=.9)=>new THREE.MeshStandardMaterial({color,roughness:rough});
+const groundMat=mat(0x879879), asphaltMat=mat(0x41464a), sidewalkMat=mat(0xb9b8ad);
+const wallMats=[0xc9c3b4,0xb7c0bd,0xd1c8b9,0xaaaead,0xc5b6a8,0xbcc4c1].map(c=>mat(c));
+const ground=new THREE.Mesh(new THREE.PlaneGeometry(5000,5000),groundMat);
+ground.rotation.x=-Math.PI/2;ground.position.y=-.12;scene.add(ground);
+
+let yaw=0,pitch=0,ready=false,runMode=false,vertical=0,onGround=true;
+let moveX=0,moveY=0,lookPointer=null,lastLookX=0,lastLookY=0;
+const keys={};
+const chunks=new Map(), colliders=[];
+let lastChunkLoad=0,loadingChunks=new Set(),totalBuildings=0,totalRoads=0;
+const endpoints=[
+ 'https://overpass-api.de/api/interpreter',
+ 'https://overpass.kumi.systems/api/interpreter',
+ 'https://overpass.private.coffee/api/interpreter',
+ 'https://overpass.nchc.org.tw/api/interpreter'
+];
+const chunkKey=(cx,cz)=>`${cx}:${cz}`;
+const chunkFor=(x,z)=>({x:Math.floor(x/CHUNK),z:Math.floor(z/CHUNK)});
+function parseHeight(tags){
+ const raw=tags.height;
+ if(raw!==undefined){
+  const n=parseFloat(String(raw).replace(',','.'));
+  if(Number.isFinite(n)&&n>0){const unit=String(raw).toLowerCase();return {height:unit.includes('ft')||unit.includes('feet')?n*0.3048:n,source:'height'};}
+ }
+ const levels=Number(tags['building:levels']);
+ if(Number.isFinite(levels)&&levels>0)return {height:levels*3.0,source:'levels'};
+ const type=String(tags.building||'').toLowerCase();
+ return {height:(['house','detached','semidetached_house','bungalow'].includes(type)?6.5:9),source:'estimated'};
+}
+function polygonArea(pts){let a=0;for(let i=0;i<pts.length;i++){const q=pts[(i+1)%pts.length];a+=pts[i].x*q.z-q.x*pts[i].z;}return Math.abs(a/2);}
+function addBuilding(group,nodes,tags,chunk){
+ const pts=nodes.map(n=>toLocal(n.lon,n.lat));
+ if(pts.length<4||polygonArea(pts)<8)return;
+ const shape=new THREE.Shape();shape.moveTo(pts[0].x,-pts[0].z);
+ for(let i=1;i<pts.length;i++)shape.lineTo(pts[i].x,-pts[i].z);
+ shape.closePath();
+ const h=parseHeight(tags).height;
+ // Не обрезаем реальные height: геометрия отражает значение источника.
+ const geo=new THREE.ExtrudeGeometry(shape,{depth:Math.max(2,h),bevelEnabled:false,curveSegments:1});
+ const mesh=new THREE.Mesh(geo,wallMats[Math.abs(Number(tags.building?.length)||0)%wallMats.length]);
+ mesh.rotation.x=-Math.PI/2;mesh.position.y=0;group.add(mesh);
+ const xs=pts.map(p=>p.x),zs=pts.map(p=>p.z);
+ const minX=Math.min(...xs),maxX=Math.max(...xs),minZ=Math.min(...zs),maxZ=Math.max(...zs);
+ const col={minX,maxX,minZ,maxZ,pts,chunk:chunk.key};
+ colliders.push(col);chunk.colliders.push(col);
+}
+function makeRoad(group,a,b,width){
+ const dx=b.x-a.x,dz=b.z-a.z,len=Math.hypot(dx,dz);if(len<1)return;
+ const mesh=new THREE.Mesh(new THREE.BoxGeometry(width,.08,len),asphaltMat);
+ mesh.position.set((a.x+b.x)/2,.0,(a.z+b.z)/2);mesh.rotation.y=Math.atan2(dx,dz);group.add(mesh);
+ const edgeW=Math.max(.55,width*.1);
+ for(const side of [-1,1]){
+  const off=width/2+edgeW/2,nx=dz/len*off*side,nz=-dx/len*off*side;
+  const sw=new THREE.Mesh(new THREE.BoxGeometry(edgeW,.11,len),sidewalkMat);
+  sw.position.set((a.x+b.x)/2+nx,.035,(a.z+b.z)/2+nz);sw.rotation.y=mesh.rotation.y;group.add(sw);
+ }
+}
+function addRoadWay(group,nodes,tags){
+ if(nodes.length<2)return;
+ const highway=tags.highway||'residential';
+ const widths={motorway:13,trunk:12,primary:10,secondary:8,tertiary:7,residential:6,unclassified:5,service:3.5,living_street:4,pedestrian:4,track:3,path:1.8,footway:1.6};
+ const width=widths[highway]||4.5,pts=nodes.map(n=>toLocal(n.lon,n.lat));
+ for(let i=0;i<pts.length-1;i++)makeRoad(group,pts[i],pts[i+1],width);
+}
+function chunkBounds(cx,cz){
+ const x1=cx*CHUNK,z1=cz*CHUNK,x2=x1+CHUNK,z2=z1+CHUNK;
+ const a=toGeo(x1,z2),b=toGeo(x2,z1);
+ return [a.lat,a.lon,b.lat,b.lon];
+}
+async function requestOverpass(query){
+ let errors=[];
+ // GET пробуем первым: он не вызывает CORS preflight и часто надёжнее
+ // работает из мобильных браузеров и GitHub Pages.
+ for(const endpoint of endpoints){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),22000);
+  try{
+   const url=endpoint+'?data='+encodeURIComponent(query);
+   const res=await fetch(url,{method:'GET',mode:'cors',cache:'no-store',headers:{'Accept':'application/json'},signal:controller.signal});
+   if(!res.ok)throw new Error('HTTP '+res.status);
+   const data=await res.json();
+   if(!data||!Array.isArray(data.elements))throw new Error('Некорректный ответ Overpass');
+   return data;
+  }catch(e){errors.push(endpoint.replace('https://','')+': '+(e.name==='AbortError'?'тайм-аут':e.message||'ошибка сети'));}
+  finally{clearTimeout(timer);}
+ }
+ // Резервный способ — POST. Некоторые экземпляры Overpass лучше принимают его.
+ for(const endpoint of endpoints.slice(0,3)){
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),22000);
+  try{
+   const res=await fetch(endpoint,{method:'POST',mode:'cors',headers:{'Content-Type':'application/x-www-form-urlencoded;charset=UTF-8','Accept':'application/json'},body:'data='+encodeURIComponent(query),signal:controller.signal});
+   if(!res.ok)throw new Error('HTTP '+res.status);
+   const data=await res.json();
+   if(!data||!Array.isArray(data.elements))throw new Error('Некорректный ответ Overpass');
+   return data;
+  }catch(e){errors.push(endpoint.replace('https://','')+' POST: '+(e.name==='AbortError'?'тайм-аут':e.message||'ошибка сети'));}
+  finally{clearTimeout(timer);}
+ }
+ throw new Error('Все серверы Overpass недоступны. '+errors.join(' | '));
+}
+
+// Резервный источник: основной OpenStreetMap API (не Overpass).
+// API возвращает XML для небольшого bbox; преобразуем его в тот же формат,
+// который использует построитель мира. Размер чанка игры намного меньше
+// максимального bbox API.
+async function requestMainOsmApi(south,west,north,east){
+ const bbox=[west,south,east,north].join(',');
+ const url='https://api.openstreetmap.org/api/0.6/map?bbox='+encodeURIComponent(bbox);
+ const controller=new AbortController();
+ const timer=setTimeout(()=>controller.abort(),18000);
+ try{
+  const res=await fetch(url,{method:'GET',mode:'cors',cache:'no-store',headers:{'Accept':'application/xml'},signal:controller.signal});
+  if(!res.ok)throw new Error('OSM API HTTP '+res.status);
+  const xml=await res.text();
+  if(!xml||!xml.includes('<osm'))throw new Error('OSM API вернул пустой или неизвестный ответ');
+  const doc=new DOMParser().parseFromString(xml,'application/xml');
+  if(doc.querySelector('parsererror'))throw new Error('Не удалось разобрать XML OpenStreetMap');
+  const elements=[];
+  doc.querySelectorAll('node').forEach(el=>{
+   elements.push({type:'node',id:Number(el.getAttribute('id')),lat:Number(el.getAttribute('lat')),lon:Number(el.getAttribute('lon'))});
+  });
+  doc.querySelectorAll('way').forEach(el=>{
+   const way={type:'way',id:Number(el.getAttribute('id')),nodes:[],tags:{}};
+   el.querySelectorAll(':scope > nd').forEach(nd=>way.nodes.push(Number(nd.getAttribute('ref'))));
+   el.querySelectorAll(':scope > tag').forEach(tag=>way.tags[tag.getAttribute('k')]=tag.getAttribute('v'));
+   elements.push(way);
+  });
+  if(!elements.length)throw new Error('В этом участке OSM API не вернул объектов');
+  return {elements,source:'OpenStreetMap API'};
+ }finally{clearTimeout(timer);}
+}
+
+async function loadChunk(cx,cz,strict=false){
+ const key=chunkKey(cx,cz);if(chunks.has(key)||loadingChunks.has(key))return;
+ loadingChunks.add(key);
+ try{
+  const [s,w,n,e]=chunkBounds(cx,cz),bbox=[s,w,n,e].join(',');
+  const query=`[out:json][timeout:28];(way["building"](${bbox});way["highway"~"^(motorway|trunk|primary|secondary|tertiary|residential|unclassified|service|living_street|pedestrian|footway|path|track)$"](${bbox}););out body;>;out skel qt;`;
+  let data,sourceLabel='Overpass';
+  try{
+   data=await requestOverpass(query);
+  }catch(overpassError){
+   console.warn('Overpass недоступен; переключаемся на основной OSM API',overpassError);
+   msg.textContent='Overpass недоступен. Пробуем резервный OpenStreetMap API…';
+   data=await requestMainOsmApi(s,w,n,e);
+   sourceLabel='основной OpenStreetMap API';
+  }
+  const nodes=new Map(),ways=[];
+  for(const el of data.elements||[]){if(el.type==='node')nodes.set(el.id,{lon:el.lon,lat:el.lat});else if(el.type==='way')ways.push(el);}
+  const group=new THREE.Group(),chunk={key,group,colliders:[],buildings:0,roads:0,source:sourceLabel};
+  for(const w of ways){
+   if(!w.nodes||!w.tags?.building)continue;
+   const pts=w.nodes.map(id=>nodes.get(id)).filter(Boolean);
+   if(pts.length>=4){addBuilding(group,pts,w.tags,chunk);chunk.buildings++;}
+  }
+  for(const w of ways){
+   if(!w.nodes||!w.tags?.highway)continue;
+   const pts=w.nodes.map(id=>nodes.get(id)).filter(Boolean);
+   addRoadWay(group,pts,w.tags);chunk.roads++;
+  }
+  scene.add(group);chunks.set(key,chunk);totalBuildings+=chunk.buildings;totalRoads+=chunk.roads;
+  updateStats();
+ }catch(err){
+  console.warn('Chunk load failed',key,err);
+  msg.textContent='Не удалось загрузить часть карты. Повторяем при следующем перемещении…';
+  if(strict)throw err;
+ }finally{loadingChunks.delete(key);}
+}
+function disposeChunk(chunk){
+ scene.remove(chunk.group);
+ chunk.group.traverse(o=>{if(o.geometry)o.geometry.dispose();});
+ for(const c of chunk.colliders){const i=colliders.indexOf(c);if(i>=0)colliders.splice(i,1);}
+ totalBuildings-=chunk.buildings;totalRoads-=chunk.roads;
+}
+function updateStats(){
+ stats.textContent=`OSM рядом: ${totalBuildings} зданий · ${totalRoads} участков дорог`;
+}
+async function streamWorld(force=false){
+ const now=performance.now();if(!force&&now-lastChunkLoad<LOAD_INTERVAL)return;lastChunkLoad=now;
+ const c=chunkFor(camera.position.x,camera.position.z),wanted=new Set();
+ const jobs=[];
+ for(let x=c.x-CHUNK_RADIUS;x<=c.x+CHUNK_RADIUS;x++)for(let z=c.z-CHUNK_RADIUS;z<=c.z+CHUNK_RADIUS;z++){
+  const key=chunkKey(x,z);wanted.add(key);if(!chunks.has(key)&&!loadingChunks.has(key))jobs.push([x,z]);
+ }
+ for(const [key,chunk] of chunks){if(!wanted.has(key)){disposeChunk(chunk);chunks.delete(key);}}
+ // Сначала ближайшие к игроку квадраты, чтобы стартовая позиция не оказалась пустой.
+ jobs.sort((a,b)=>Math.hypot(a[0]-c.x,a[1]-c.z)-Math.hypot(b[0]-c.x,b[1]-c.z));
+ // Не более двух запросов Overpass одновременно; остальные участки подхватит следующий тик.
+ await Promise.allSettled(jobs.slice(0,2).map(([x,z])=>loadChunk(x,z)));
+}
+function pointInPolygon(x,z,pts){
+ let inside=false;
+ for(let i=0,j=pts.length-1;i<pts.length;j=i++){
+  const a=pts[i],b=pts[j];
+  if(((a.z>z)!==(b.z>z))&&(x<(b.x-a.x)*(z-a.z)/(b.z-a.z)+a.x))inside=!inside;
+ }
+ return inside;
+}
+function collides(x,z){
+ for(const b of colliders){
+  if(x<b.minX-0.35||x>b.maxX+0.35||z<b.minZ-0.35||z>b.maxZ+0.35)continue;
+  if(pointInPolygon(x,z,b.pts))return true;
+  // Дополнительный небольшой радиус от стен.
+  for(let i=0;i<b.pts.length;i++){
+   const a=b.pts[i],q=b.pts[(i+1)%b.pts.length],dx=q.x-a.x,dz=q.z-a.z;
+   const t=THREE.MathUtils.clamp(((x-a.x)*dx+(z-a.z)*dz)/(dx*dx+dz*dz||1),0,1);
+   if(Math.hypot(x-(a.x+t*dx),z-(a.z+t*dz))<.35)return true;
+  }
+ }
+ return false;
+}
+function resetPlayer(){
+ // Стартуем в пределах исходной зоны Тавды; игрок остаётся на уровне земли.
+ camera.position.set(-8,1.72,16);yaw=0;pitch=0;vertical=0;onGround=true;
+ camera.rotation.set(0,yaw,0,'YXZ');streamWorld(true);
+}
+const stick=document.getElementById('stick'),knob=document.getElementById('knob');
+function updateStick(e){
+ const r=stick.getBoundingClientRect(),cx=r.left+r.width/2,cy=r.top+r.height/2;
+ let dx=e.clientX-cx,dy=e.clientY-cy;const max=47,len=Math.hypot(dx,dy);if(len>max){dx*=max/len;dy*=max/len;}
+ knob.style.transform=`translate(${dx}px,${dy}px)`;moveX=dx/max;moveY=dy/max;
+}
+stick.addEventListener('pointerdown',e=>{e.preventDefault();stick.setPointerCapture(e.pointerId);updateStick(e);});
+stick.addEventListener('pointermove',e=>{if(e.buttons||e.pressure>0)updateStick(e);});
+function stopStick(){moveX=0;moveY=0;knob.style.transform='translate(0,0)';}
+stick.addEventListener('pointerup',stopStick);stick.addEventListener('pointercancel',stopStick);
+renderer.domElement.addEventListener('pointerdown',e=>{
+ if(e.clientX<innerWidth*.38&&e.clientY>innerHeight*.45)return;
+ lookPointer=e.pointerId;lastLookX=e.clientX;lastLookY=e.clientY;
+ renderer.domElement.setPointerCapture(e.pointerId);
+});
+renderer.domElement.addEventListener('pointermove',e=>{
+ if(lookPointer!==e.pointerId)return;
+ const dx=e.clientX-lastLookX,dy=e.clientY-lastLookY;lastLookX=e.clientX;lastLookY=e.clientY;
+ yaw-=dx*.0042;pitch-=dy*.0032;pitch=THREE.MathUtils.clamp(pitch,-1.15,1.15);camera.rotation.set(pitch,yaw,0,'YXZ');
+});
+function endLook(e){if(lookPointer===e.pointerId)lookPointer=null;}
+renderer.domElement.addEventListener('pointerup',endLook);renderer.domElement.addEventListener('pointercancel',endLook);
+const runBtn=document.getElementById('run');
+runBtn.addEventListener('pointerdown',e=>{e.preventDefault();runMode=true;});
+['pointerup','pointercancel','pointerleave'].forEach(ev=>runBtn.addEventListener(ev,()=>runMode=false));
+document.getElementById('jump').onclick=()=>{if(onGround){vertical=5.2;onGround=false;}};
+document.getElementById('reset').onclick=resetPlayer;
+document.getElementById('reload').onclick=()=>location.reload();
+window.addEventListener('keydown',e=>{keys[e.code]=true;});
+window.addEventListener('keyup',e=>{keys[e.code]=false;});
+window.addEventListener('blur',()=>{stopStick();runMode=false;for(const k in keys)keys[k]=false;});
+
+let lastAddressAt=0,lastAddressX=Infinity,lastAddressZ=Infinity,addressBusy=false;
+async function updateAddress(force=false){
+ const now=Date.now(),x=camera.position.x,z=camera.position.z;
+ if(addressBusy||(!force&&now-lastAddressAt<12000&&Math.hypot(x-lastAddressX,z-lastAddressZ)<35))return;
+ lastAddressAt=now;lastAddressX=x;lastAddressZ=z;addressBusy=true;
+ const geo=toGeo(x,z);
+ addressEl.textContent=`📍 Тавда · ${geo.lat.toFixed(5)}, ${geo.lon.toFixed(5)}`;
+ try{
+  const url=`https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${geo.lat}&lon=${geo.lon}&zoom=18&addressdetails=1`;
+  const res=await fetch(url,{headers:{'Accept':'application/json'}});
+  if(!res.ok)throw new Error('Nominatim HTTP '+res.status);
+  const data=await res.json(),a=data.address||{};
+  const street=a.road||a.pedestrian||a.residential||a.footway||a.path||a.neighbourhood;
+  const house=a.house_number;
+  if(street)addressEl.textContent=`📍 Тавда, ${street}${house?', '+house:''}`;
+  else if(data.name)addressEl.textContent=`📍 Тавда, рядом: ${data.name}`;
+  else addressEl.textContent=`📍 ${geo.lat.toFixed(5)}, ${geo.lon.toFixed(5)}`;
+ }catch(e){
+  console.warn('Reverse geocoding unavailable',e);
+  addressEl.textContent=`📍 Тавда · ${geo.lat.toFixed(5)}, ${geo.lon.toFixed(5)} (адрес недоступен)`;
+ }finally{addressBusy=false;}
+}
+let last=performance.now();
+function animate(now){
+ requestAnimationFrame(animate);
+ const dt=Math.min((now-last)/1000,.04);last=now;
+ if(ready){
+  sky.position.copy(camera.position);
+  cloudLayer.position.set(camera.position.x,0,camera.position.z);
+  let forward=-moveY+(keys.KeyW||keys.ArrowUp?1:0)-(keys.KeyS||keys.ArrowDown?1:0);
+  let strafe=moveX+(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0);
+  const l=Math.hypot(forward,strafe)||1;forward/=l;strafe/=l;
+  const speed=runMode?7.2:3.8;
+  const dx=(-Math.sin(yaw)*forward+Math.cos(yaw)*strafe)*speed*dt;
+  const dz=(-Math.cos(yaw)*forward-Math.sin(yaw)*strafe)*speed*dt;
+  const nx=camera.position.x+dx,nz=camera.position.z+dz;
+  if(!collides(nx,camera.position.z))camera.position.x=nx;
+  if(!collides(camera.position.x,nz))camera.position.z=nz;
+  vertical-=14*dt;camera.position.y+=vertical*dt;
+  if(camera.position.y<1.72){camera.position.y=1.72;vertical=0;onGround=true;}
+  streamWorld();updateAddress();
+ }
+ renderer.render(scene,camera);
+}
+requestAnimationFrame(animate);
+window.addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight);});
+async function boot(){
+ try{
+  loadtext.textContent='Загружаем реальные здания и дороги OSM. При сбое Overpass попробуем основной OSM API…';
+  const startChunk=chunkFor(camera.position.x,camera.position.z);
+  await loadChunk(startChunk.x,startChunk.z,true);
+  if(!chunks.size)throw new Error('Не удалось получить данные OpenStreetMap. Проверь подключение к Overpass API.');
+  ready=true;
+  await streamWorld(true);
+  updateAddress(true);
+  msg.textContent='Двигайся по улицам: джойстик слева, свайп справа — осмотр.';
+  loadtext.textContent='Окружающий район построен по объектам OpenStreetMap. Новые участки подгружаются при движении.';
+  loadstats.textContent=`Загружено участков: ${chunks.size}`;
+  document.getElementById('start').style.display='inline-block';
+  document.getElementById('start').onclick=()=>document.getElementById('loading').style.display='none';
+ }catch(err){
+  console.error(err);
+  loadtext.textContent='Не удалось загрузить карту. Проверь интернет или попробуй повторить позже.';
+  loadstats.textContent=String(err.message||err)+'\nНе ответили Overpass и резервный OpenStreetMap API. Попробуй позже или проверь доступ к api.openstreetmap.org.';
+  document.getElementById('start').textContent='Повторить загрузку';
+  document.getElementById('start').style.display='inline-block';
+  document.getElementById('start').onclick=()=>{document.getElementById('start').style.display='none';boot();};
+ }
+}
+boot();
+</script>
+</body>
+</html>
